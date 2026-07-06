@@ -5,6 +5,10 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 /// Daemon status.
 #[derive(Debug, Clone)]
@@ -111,14 +115,17 @@ impl DaemonManager {
         let stderr_handle = log_handle
             .try_clone()
             .context("failed to duplicate log handle for stderr")?;
-        let child = std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command
             .arg("--foreground")
             .arg("--config")
             .arg(config_path)
+            .stdin(Stdio::null())
             .stdout(log_handle)
-            .stderr(stderr_handle)
-            .spawn()
-            .context("failed to spawn oxios daemon")?;
+            .stderr(stderr_handle);
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn().context("failed to spawn oxios daemon")?;
 
         let pid = child.id();
         self.write_pid(pid)?;

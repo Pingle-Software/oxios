@@ -177,6 +177,40 @@ impl OxiosEngine {
                     source = ?source,
                     "Injected credential into engine"
                 );
+
+                // Catalog-backed providers are not always present in oxi-ai's
+                // static registry. When a user override defines an
+                // OpenAI-compatible provider, register both the provider
+                // factory and its models in the SDK's runtime registry so
+                // AgentBuilder can resolve and execute them.
+                if oxi_sdk::get_provider_models(provider).is_empty()
+                    && let Some(cat) = catalog.as_ref()
+                    && let Some(provider_entry) = cat.get_provider_sync(provider)
+                    && let Some(base_url) = provider_entry.base_url.clone()
+                    && matches!(
+                        provider_entry.protocol,
+                        oxi_sdk::CatalogProtocol::OpenAiCompletions
+                            | oxi_sdk::CatalogProtocol::OpenAiCompatible
+                    )
+                {
+                    let factory_key = key.clone();
+                    let factory_base_url = base_url.clone();
+                    builder = builder.provider_factory(provider, move || {
+                        Ok(Arc::new(oxi_sdk::OpenAiProvider::with_base_url_and_key(
+                            &factory_base_url,
+                            Some(factory_key.clone()),
+                        )))
+                    });
+
+                    for entry in cat.list_models_sync(provider) {
+                        let mut model = oxi_sdk::bridge::catalog_entry_to_model(provider, &entry);
+                        if model.base_url.is_empty() {
+                            model.base_url = base_url.clone();
+                        }
+                        builder = builder.model(model);
+                    }
+                }
+
                 builder = builder.api_key(provider, key);
             }
         }
@@ -667,6 +701,154 @@ impl std::fmt::Debug for EngineHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxi_sdk::{
+        CatalogEvent, CatalogModelEntry, CatalogProtocol, CatalogProviderEntry, CatalogSource,
+        RefreshOutcome, SdkResult,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::broadcast;
+
+    struct StaticCatalog {
+        provider: CatalogProviderEntry,
+        model: CatalogModelEntry,
+        tx: broadcast::Sender<CatalogEvent>,
+    }
+
+    impl StaticCatalog {
+        fn new(provider_id: &str, model_id: &str, base_url: &str) -> Arc<Self> {
+            let (tx, _) = broadcast::channel(16);
+            Arc::new(Self {
+                provider: CatalogProviderEntry {
+                    id: provider_id.to_string(),
+                    display_name: provider_id.to_string(),
+                    aliases: Vec::new(),
+                    protocol: CatalogProtocol::OpenAiCompatible,
+                    env_key: None,
+                    extra_env_keys: Vec::new(),
+                    base_url: Some(base_url.to_string()),
+                    extra_headers: Vec::new(),
+                    category: String::new(),
+                    description: String::new(),
+                    default_enabled: true,
+                },
+                model: CatalogModelEntry {
+                    provider: provider_id.to_string(),
+                    model_id: model_id.to_string(),
+                    name: model_id.to_string(),
+                    protocol: CatalogProtocol::OpenAiCompatible,
+                    source: CatalogSource::Override,
+                    base_url: None,
+                    reasoning: false,
+                    supports_vision: false,
+                    cost_input: 0.0,
+                    cost_output: 0.0,
+                    cost_cache_read: 0.0,
+                    cost_cache_write: 0.0,
+                    context_window: 1024,
+                    max_tokens: 256,
+                    input_modalities: vec!["text".to_string()],
+                    release_date: None,
+                    status: None,
+                },
+                tx,
+            })
+        }
+    }
+
+    impl ModelCatalog for StaticCatalog {
+        fn list_providers(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = SdkResult<Vec<String>>> + Send + '_>> {
+            Box::pin(async move { Ok(self.list_providers_sync()) })
+        }
+
+        fn get_provider(
+            &self,
+            provider_id: &str,
+        ) -> Pin<Box<dyn Future<Output = SdkResult<Option<CatalogProviderEntry>>> + Send + '_>>
+        {
+            let provider_id = provider_id.to_string();
+            Box::pin(async move { Ok(self.get_provider_sync(&provider_id)) })
+        }
+
+        fn list_models(
+            &self,
+            provider_id: &str,
+        ) -> Pin<Box<dyn Future<Output = SdkResult<Vec<CatalogModelEntry>>> + Send + '_>> {
+            let provider_id = provider_id.to_string();
+            Box::pin(async move { Ok(self.list_models_sync(&provider_id)) })
+        }
+
+        fn get_model(
+            &self,
+            provider_id: &str,
+            model_id: &str,
+        ) -> Pin<Box<dyn Future<Output = SdkResult<Option<CatalogModelEntry>>> + Send + '_>>
+        {
+            let provider_id = provider_id.to_string();
+            let model_id = model_id.to_string();
+            Box::pin(async move { Ok(self.get_model_sync(&provider_id, &model_id)) })
+        }
+
+        fn search(
+            &self,
+            pattern: &str,
+        ) -> Pin<Box<dyn Future<Output = SdkResult<Vec<CatalogModelEntry>>> + Send + '_>> {
+            let pattern = pattern.to_string();
+            Box::pin(async move { Ok(self.search_sync(&pattern)) })
+        }
+
+        fn model_count(&self) -> Pin<Box<dyn Future<Output = SdkResult<usize>> + Send + '_>> {
+            Box::pin(async move { Ok(self.model_count_sync()) })
+        }
+
+        fn refresh(&self) -> Pin<Box<dyn Future<Output = SdkResult<RefreshOutcome>> + Send + '_>> {
+            Box::pin(async {
+                Ok(RefreshOutcome::Offline {
+                    reason: "static test",
+                })
+            })
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<CatalogEvent> {
+            self.tx.subscribe()
+        }
+
+        fn list_providers_sync(&self) -> Vec<String> {
+            vec![self.provider.id.clone()]
+        }
+
+        fn get_provider_sync(&self, provider_id: &str) -> Option<CatalogProviderEntry> {
+            (provider_id == self.provider.id).then(|| self.provider.clone())
+        }
+
+        fn list_models_sync(&self, provider_id: &str) -> Vec<CatalogModelEntry> {
+            if provider_id == self.provider.id {
+                vec![self.model.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn get_model_sync(&self, provider_id: &str, model_id: &str) -> Option<CatalogModelEntry> {
+            (provider_id == self.provider.id && model_id == self.model.model_id)
+                .then(|| self.model.clone())
+        }
+
+        fn search_sync(&self, pattern: &str) -> Vec<CatalogModelEntry> {
+            if pattern.is_empty() || self.model.model_id.contains(pattern) {
+                vec![self.model.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn model_count_sync(&self) -> usize {
+            1
+        }
+    }
+
     #[test]
     fn resolve_default_reflects_hot_swap() {
         // The single source of truth: after a swap, resolve_default returns
@@ -757,6 +939,32 @@ mod tests {
             .credential("openai", "sk-test", None)
             .build();
         assert_eq!(engine.default_model_id(), "openai/gpt-4o");
+    }
+
+    #[test]
+    fn test_catalog_backed_openai_compatible_provider_is_executable() {
+        let catalog = StaticCatalog::new(
+            "custom-openai-compatible",
+            "custom-model",
+            "https://example.invalid/v1",
+        );
+
+        let engine = OxiosEngine::from_config_with_catalog(
+            "custom-openai-compatible/custom-model",
+            Some("sk-test"),
+            catalog,
+        );
+
+        let model = engine
+            .resolve_model("custom-openai-compatible/custom-model")
+            .expect("catalog-backed model should resolve");
+        assert_eq!(model.provider, "custom-openai-compatible");
+        assert_eq!(model.id, "custom-model");
+
+        assert!(
+            engine.create_provider("custom-openai-compatible").is_ok(),
+            "catalog-backed OpenAI-compatible provider should be creatable"
+        );
     }
 
     #[test]
